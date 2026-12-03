@@ -10,6 +10,7 @@ import Cocoa
 import ApplicationServices
 import MapKit
 import CryptoKit
+import IOKit
 
 let TABS = ["People", "Devices", "Items"]
 let BUNDLE = "com.apple.findmy"
@@ -29,16 +30,19 @@ func usage() -> Never {
                                           People row to a soma stream (default
                                           friend_city_checks); --every loops forever
       findmy --selftest                   run parser self-checks
+      findmy health                       read private collector health (no UI or credentials)
 
     OPTIONS
       --geocode        with `detail`, also resolve lat/lon (MapKit, local)
       --text           human-readable output instead of JSON
       --repair         if the UI is unreadable, or (collect) every exact
                        displayed age is over 20 min (Find My stopped
-                       refreshing), restart Find My, at most hourly for
-                       staleness. Off by default: relaunching makes the
-                       window visibly appear on screen.
+                       refreshing), allow two restart attempts per outage,
+                       at least 15 min apart. Blocked consoles/sheets never
+                       repair. Off by default: the window visibly reopens.
       --launch=no      never launch Find My; fail if it is not ready
+      --health-file FILE  collector health state (default: XDG_STATE_HOME/
+                          friend-location-collector/health.json)
 
     NOTES
       Find My must be running with a window, on a Mac with a real display
@@ -72,12 +76,15 @@ let tokenCmd   = takeOption("--token-cmd")
 let handlesPath = takeOption("--handles")
 let streamName = takeOption("--stream") ?? "friend_city_checks"
 let every      = takeOption("--every").map { Int($0) ?? -1 } ?? 0
+let healthPath = takeOption("--health-file") ??
+    ((ProcessInfo.processInfo.environment["XDG_STATE_HOME"] ??
+        NSHomeDirectory() + "/.local/state") + "/friend-location-collector/health.json")
 
 var mode = "all"
 var detailName = ""
 if let first = args.first {
-    if first == "collect" {
-        mode = "collect"
+    if ["collect", "health"].contains(first) {
+        mode = first
     } else if first == "detail" {
         mode = "detail"
         detailName = args.dropFirst().joined(separator: " ")
@@ -290,6 +297,169 @@ func recordJSON(_ record: [String: Any]) -> Data {
     try! JSONSerialization.data(withJSONObject: record, options: [.sortedKeys, .withoutEscapingSlashes])
 }
 
+// MARK: - Private collector health and bounded recovery
+
+enum UICondition: String { case ready, locked, unavailable, blockedSheet, missingWindow, unreadable, stale }
+
+func consoleCondition(_ session: [String: Any]?, displays: UInt32) -> UICondition? {
+    guard let session, session["kCGSSessionOnConsoleKey"] as? Bool == true,
+          session["kCGSessionLoginDoneKey"] as? Bool == true, displays > 0 else { return .unavailable }
+    return session["CGSSessionScreenIsLocked"] as? Bool == true ? .locked : nil
+}
+
+struct RecoveryBudget: Codable {
+    var attempts = 0
+    var lastAttemptAt: Double?
+    mutating func reserve(_ condition: UICondition, enabled: Bool, now: Double) -> String {
+        guard enabled else { return "disabled" }
+        guard [.missingWindow, .unreadable, .stale].contains(condition) else { return "blocked" }
+        guard attempts < 2 else { return "budget_exhausted" }
+        if let lastAttemptAt, now - lastAttemptAt < 900 { return "cooldown" }
+        attempts += 1
+        lastAttemptAt = now
+        return "reserved"
+    }
+}
+
+struct CollectorHealth: Codable {
+    var updatedAt: Double?
+    var lastCompleteAppendAt: Double?
+    var lastFreshAppendAt: Double?
+    var consecutiveFailures = 0
+    var failureStage: String?
+    var recovery = RecoveryBudget()
+    var repairAttempts = 0
+    var repairDecision: String?
+    var lastRepairResult: String?
+    var rows = 0
+    var appended = 0
+    var fresh = 0
+    var unresolved = 0
+    var interval = 600
+    var repairStateKnown = true
+
+    mutating func record(now: Double, stage: String?, complete: Bool, expected: Int,
+                         appended: Int, fresh: Int, unresolved: Int) {
+        updatedAt = now
+        self.rows = expected; self.appended = appended; self.fresh = fresh; self.unresolved = unresolved
+        let delivered = stage == nil && complete && expected > 0 && appended == expected
+        if delivered { lastCompleteAppendAt = now }
+        failureStage = stage ?? (!complete ? "coverage" : appended != expected ? "append" :
+            unresolved > 0 ? "identity" : fresh == 0 || expected == 0 ? "freshness" : nil)
+        if failureStage == nil {
+            lastFreshAppendAt = now
+            consecutiveFailures = 0
+            recovery.attempts = 0 // retain cooldown across a recovery and immediate relapse
+            repairStateKnown = true
+        } else { consecutiveFailures += 1 }
+    }
+
+    func status(now: Double) -> String {
+        guard let updatedAt else { return "unknown" }
+        let maxSilence = Double(max(900, interval + 300))
+        guard now >= updatedAt, now - updatedAt <= maxSilence else { return "stale" }
+        if failureStage == nil { return "healthy" }
+        if consecutiveFailures >= 3 { return "degraded" }
+        return "retrying"
+    }
+    func json(now: Double) -> [String: Any] {
+        var value = (try! JSONSerialization.jsonObject(with: JSONEncoder().encode(self))) as! [String: Any]
+        value["status"] = status(now: now)
+        return value
+    }
+    static func load(_ path: String) throws -> CollectorHealth {
+        guard FileManager.default.fileExists(atPath: path) else { return CollectorHealth() }
+        let value = try JSONDecoder().decode(CollectorHealth.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        guard (0...2).contains(value.recovery.attempts), value.consecutiveFailures >= 0,
+              value.repairAttempts >= 0 else {
+            throw NSError(domain: "collector-health", code: 1)
+        }
+        return value
+    }
+    static func forCollection(_ path: String) -> CollectorHealth {
+        do { return try load(path) }
+        catch {
+            var health = CollectorHealth()
+            health.repairStateKnown = false
+            return health
+        }
+    }
+    func save(_ path: String) throws {
+        let url = URL(fileURLWithPath: path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                               withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(self).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+    }
+}
+
+/// The same orchestration is exercised without native effects by --selftest.
+/// Persist a reservation before any restart so a process restart cannot evade it.
+func recoverUI(_ condition: UICondition, enabled: Bool, now: Double, health: inout CollectorHealth,
+               persist: (CollectorHealth) throws -> Void, restart: () -> UICondition) throws -> UICondition {
+    guard health.repairStateKnown else { health.repairDecision = "state_unknown"; return condition }
+    health.repairDecision = health.recovery.reserve(condition, enabled: enabled, now: now)
+    guard health.repairDecision == "reserved" else { return condition }
+    health.repairAttempts += 1
+    health.lastRepairResult = "pending"
+    try persist(health)
+    let result = restart()
+    health.lastRepairResult = result.rawValue
+    try persist(health)
+    return result
+}
+
+func withHealthLock<T>(_ path: String, _ body: () throws -> T) throws -> T {
+    let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                           withIntermediateDirectories: true,
+                                           attributes: [.posixPermissions: 0o700])
+    let fd = open(url.path + ".lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { throw NSError(domain: "collector-health-lock", code: 1) }
+    defer { close(fd) }
+    guard flock(fd, LOCK_EX) == 0 else { throw NSError(domain: "collector-health-lock", code: 2) }
+    defer { flock(fd, LOCK_UN) }
+    return try body()
+}
+
+func freshCount(_ records: [[String: Any]], now: Double) -> Int {
+    records.filter {
+        guard $0["paused"] as? Bool == false, let age = $0["age_seconds"] as? Int,
+              let checked = $0["checked_at"] as? Int, let city = $0["city"] as? String else { return false }
+        return !city.isEmpty && age >= 0 && age <= 600 && now >= Double(checked) && now - Double(checked) <= 900
+    }.count
+}
+
+/// Keep upload and health classification together: an HTTP failure or partial
+/// delivery never promotes the batch, and the original source records are sent verbatim.
+func performAppend(_ records: [[String: Any]], complete: Bool, unresolved: Int, now: () -> Double,
+                   health: inout CollectorHealth, send: ([String: Any]) -> String?) -> (appended: Int, error: String?) {
+    var appended = 0
+    var error: String?
+    for record in records {
+        if let failure = send(record) { error = failure; break }
+        appended += 1
+    }
+    let finishedAt = now()
+    health.record(now: finishedAt, stage: error == nil ? nil : "append", complete: complete,
+                  expected: records.count, appended: appended, fresh: freshCount(records, now: finishedAt), unresolved: unresolved)
+    return (appended, error)
+}
+
+// Read-only status exits before any accessibility/native application state is initialized.
+if mode == "health" {
+    do {
+        let health = try CollectorHealth.load(healthPath)
+        let now = Date().timeIntervalSince1970
+        print(String(decoding: recordJSON(health.json(now: now)), as: UTF8.self))
+        exit(health.status(now: now) == "healthy" ? 0 : 1)
+    } catch {
+        print("{\"status\":\"unknown\",\"error\":\"health state unreadable\"}")
+        exit(1)
+    }
+}
+
 if wantSelftest {
     let cases: [(String, String, String?, String?, String?)] = [
         ("Jane Doe, Cupertino, CA , Now, 0 mi", "Jane Doe", "Cupertino, CA", "Now", "0 mi"),
@@ -427,13 +597,160 @@ if wantSelftest {
     assert(!staleView(aged([1500, 1800]), threshold: 1200))
     assert(!staleView(aged([1500, 1800, NSNull(), NSNull()]), threshold: 1200))
     assert(!staleView(aged([1200, 1800, 2100]), threshold: 1200))
-    print("selftest ok (\(cases.count + 3) parse cases + source-handle keys + enumeration + city checks + address picker + stale view)")
+    // Recovery must act on unreadable trees even when a window exists, but
+    // never on locked/unavailable consoles or unknown sheets.
+    var health = CollectorHealth()
+    health.repairStateKnown = false // existing malformed/unreadable state
+    _ = try! recoverUI(.unreadable, enabled: true, now: 0, health: &health,
+                       persist: { _ in }, restart: { assertionFailure("unknown budget must not restart"); return .ready })
+    assert(health.repairDecision == "state_unknown")
+    health.record(now: 0, stage: nil, complete: true, expected: 1, appended: 1, fresh: 1, unresolved: 0)
+    var restartCalls = 0
+    func restartReady() -> UICondition { restartCalls += 1; return .ready }
+    for state in [UICondition.locked, .unavailable, .blockedSheet] {
+        let result = try! recoverUI(state, enabled: true, now: 1000, health: &health,
+                                   persist: { _ in }, restart: restartReady)
+        assert(result == state && restartCalls == 0 && health.recovery.attempts == 0)
+    }
+    _ = try! recoverUI(.unreadable, enabled: false, now: 1000, health: &health,
+                       persist: { _ in }, restart: restartReady)
+    assert(restartCalls == 0)
+    var reservations: [Int] = []
+    var reservedResults: [String] = []
+    _ = try! recoverUI(.unreadable, enabled: true, now: 1000, health: &health,
+                       persist: { reservations.append($0.recovery.attempts); reservedResults.append($0.lastRepairResult!) }, restart: restartReady)
+    assert(restartCalls == 1 && reservations == [1, 1] && health.lastRepairResult == "ready")
+    assert(reservedResults == ["pending", "ready"])
+    _ = try! recoverUI(.missingWindow, enabled: true, now: 1899, health: &health,
+                       persist: { _ in }, restart: restartReady)
+    assert(restartCalls == 1 && health.repairDecision == "cooldown")
+    _ = try! recoverUI(.unreadable, enabled: true, now: 1900, health: &health,
+                       persist: { _ in }, restart: { restartCalls += 1; return .unreadable })
+    assert(restartCalls == 2 && health.lastRepairResult == "unreadable")
+    _ = try! recoverUI(.unreadable, enabled: true, now: 9000, health: &health,
+                       persist: { _ in }, restart: restartReady)
+    assert(restartCalls == 2 && health.repairDecision == "budget_exhausted")
+    // A process restart cannot replenish the budget.
+    health = try! JSONDecoder().decode(CollectorHealth.self, from: JSONEncoder().encode(health))
+    _ = try! recoverUI(.unreadable, enabled: true, now: 10000, health: &health,
+                       persist: { _ in }, restart: restartReady)
+    assert(restartCalls == 2)
+    for t in [10000.0, 10600.0, 11200.0] {
+        health.record(now: t, stage: "unreadable", complete: false, expected: 0,
+                      appended: 0, fresh: 0, unresolved: 0)
+    }
+    assert(health.status(now: 11200) == "degraded" && health.consecutiveFailures == 3)
+    health.record(now: 11800, stage: nil, complete: true, expected: 3, appended: 2, fresh: 3, unresolved: 0)
+    assert(health.status(now: 11800) != "healthy" && health.lastCompleteAppendAt == 0)
+    health.record(now: 12400, stage: "append", complete: true, expected: 3, appended: 3, fresh: 3, unresolved: 0)
+    assert(health.status(now: 12400) != "healthy" && health.lastCompleteAppendAt == 0)
+    health.record(now: 13000, stage: nil, complete: false, expected: 3, appended: 3, fresh: 3, unresolved: 0)
+    assert(health.status(now: 13000) != "healthy")
+    health.record(now: 13600, stage: nil, complete: true, expected: 3, appended: 3, fresh: 0, unresolved: 0)
+    assert(health.status(now: 13600) != "healthy" && health.recovery.attempts == 2)
+    health.record(now: 14200, stage: nil, complete: true, expected: 3, appended: 3, fresh: 2, unresolved: 1)
+    assert(health.status(now: 14200) != "healthy")
+    health.record(now: 14800, stage: nil, complete: true, expected: 3, appended: 3, fresh: 2, unresolved: 0)
+    assert(health.status(now: 14800) == "healthy" && health.consecutiveFailures == 0)
+    assert(health.lastCompleteAppendAt == 14800 && health.lastFreshAppendAt == 14800)
+    assert(health.status(now: 15701) == "stale" && health.recovery.attempts == 0)
+    _ = try! recoverUI(.unreadable, enabled: true, now: 15701, health: &health,
+                       persist: { _ in }, restart: restartReady)
+    assert(restartCalls == 3) // recovery followed by relapse is repairable
+    var failedSave = CollectorHealth()
+    failedSave.record(now: 0, stage: nil, complete: true, expected: 1, appended: 1, fresh: 1, unresolved: 0)
+    do {
+        _ = try recoverUI(.unreadable, enabled: true, now: 20000, health: &failedSave,
+                          persist: { _ in throw NSError(domain: "fixture", code: 1) }, restart: restartReady)
+        assertionFailure("restart reservation must persist first")
+    } catch { assert(restartCalls == 3) }
+    assert(CollectorHealth().status(now: 0) == "unknown")
+    var firstRun = CollectorHealth()
+    var bootstrapRestarts = 0
+    _ = try! recoverUI(.unreadable, enabled: true, now: 0, health: &firstRun,
+                       persist: { _ in }, restart: { bootstrapRestarts += 1; return .ready })
+    assert(bootstrapRestarts == 1 && firstRun.recovery.attempts == 1)
+    assert(consoleCondition(nil, displays: 1) == .unavailable)
+    assert(consoleCondition(["kCGSSessionOnConsoleKey": false, "kCGSessionLoginDoneKey": true], displays: 1) == .unavailable)
+    assert(consoleCondition(["kCGSSessionOnConsoleKey": true, "kCGSessionLoginDoneKey": false], displays: 1) == .unavailable)
+    assert(consoleCondition(["kCGSSessionOnConsoleKey": true, "kCGSessionLoginDoneKey": true,
+                             "CGSSessionScreenIsLocked": true], displays: 1) == .locked)
+    assert(consoleCondition(["kCGSSessionOnConsoleKey": true, "kCGSessionLoginDoneKey": true], displays: 0) == .unavailable)
+    assert(consoleCondition(["kCGSSessionOnConsoleKey": true, "kCGSessionLoginDoneKey": true], displays: 1) == nil)
+    var uploadHealth = CollectorHealth()
+    let uploadRecords: [[String: Any]] = [
+        ["source_check_id": "check-a", "paused": false, "age_seconds": 0, "checked_at": 20000, "city": "City 1"],
+        ["source_check_id": "check-b", "paused": false, "age_seconds": 600, "checked_at": 20000, "city": "City 2"]]
+    var sentIDs: [String] = []
+    let partialUpload = performAppend(uploadRecords, complete: true, unresolved: 0, now: { 20000 },
+                                     health: &uploadHealth, send: { record in
+        sentIDs.append(record["source_check_id"] as! String)
+        return sentIDs.count == 2 ? "fixture failure" : nil
+    })
+    assert(partialUpload.appended == 1 && sentIDs == ["check-a", "check-b"])
+    assert(uploadHealth.status(now: 20000) != "healthy" && uploadHealth.lastCompleteAppendAt == nil)
+    _ = performAppend(uploadRecords, complete: false, unresolved: 0, now: { 20000 },
+                      health: &uploadHealth, send: { _ in nil })
+    assert(uploadHealth.failureStage == "coverage" && uploadHealth.lastCompleteAppendAt == nil)
+    _ = performAppend(uploadRecords, complete: true, unresolved: 0, now: { 20000 },
+                      health: &uploadHealth, send: { _ in nil })
+    assert(uploadHealth.status(now: 20000) == "healthy" && uploadHealth.fresh == 2)
+    assert(freshCount(uploadRecords, now: 20901) == 0)
+    _ = performAppend(uploadRecords, complete: true, unresolved: 0, now: { 20901 },
+                      health: &uploadHealth, send: { _ in nil })
+    assert(uploadHealth.failureStage == "freshness" && uploadHealth.lastFreshAppendAt == 20000)
+    // Independent callers must reload and reserve under the same lifecycle
+    // lock, including the final state save. The first holds the boundary long
+    // enough for an unlocked second caller to reproduce the lost-budget race.
+    let fixtureDir = FileManager.default.temporaryDirectory.appendingPathComponent("findmy-selftest-" + UUID().uuidString)
+    try! FileManager.default.createDirectory(at: fixtureDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: fixtureDir) }
+    let fixturePath = fixtureDir.appendingPathComponent("health.json").path
+    try! CollectorHealth().save(fixturePath)
+    let corruptPath = fixtureDir.appendingPathComponent("corrupt.json").path
+    try! Data("{".utf8).write(to: URL(fileURLWithPath: corruptPath))
+    assert(!CollectorHealth.forCollection(corruptPath).repairStateKnown)
+    assert(CollectorHealth.forCollection(fixtureDir.appendingPathComponent("missing.json").path).repairStateKnown)
+    let permissions = try! FileManager.default.attributesOfItem(atPath: fixturePath)[.posixPermissions] as! NSNumber
+    assert(permissions.intValue == 0o600)
+    let contenders = DispatchGroup()
+    contenders.enter(); contenders.enter()
+    let condition = NSCondition()
+    var entered = 0
+    var concurrentRestarts = 0
+    DispatchQueue.concurrentPerform(iterations: 2) { _ in
+        contenders.leave()
+        try! withHealthLock(fixturePath) {
+            var local = try CollectorHealth.load(fixturePath)
+            contenders.wait()
+            condition.lock()
+            entered += 1; condition.broadcast()
+            let deadline = Date().addingTimeInterval(0.2)
+            while entered < 2 && condition.wait(until: deadline) {}
+            condition.unlock()
+            _ = try recoverUI(.unreadable, enabled: true, now: 30000, health: &local,
+                              persist: { try $0.save(fixturePath) }, restart: {
+                condition.lock(); concurrentRestarts += 1; condition.unlock()
+                return .unreadable
+            })
+            try local.save(fixturePath)
+        }
+    }
+    assert(concurrentRestarts == 1, "concurrent collectors bypassed recovery cooldown")
+    assert(try! CollectorHealth.load(fixturePath).recovery.attempts == 1)
+    try! FileManager.default.removeItem(at: fixtureDir)
+    print("selftest ok (\(cases.count + 3) parse cases + source-handle keys + enumeration + city checks + address picker + stale view + bounded recovery + collector health + upload outcomes)")
     exit(0)
 }
 
 // MARK: - Accessibility plumbing
 
-struct Failure: Error { let message: String; let code: Int32 }
+struct Failure: Error {
+    let message: String
+    let code: Int32
+    var stage: String = "ui"
+}
+var collectorHealth = CollectorHealth()
 
 /// One process drives the Find My UI at a time: another reader scrolling the
 /// same list would corrupt both reads. Waits for the per-user lock.
@@ -540,20 +857,14 @@ func windowCount() -> Int {
 
 // Find My persists window state, so a close (or a crash while closed) leaves it
 // running with zero windows and an empty AX tree.
-var didRepair = false
 func ensureWindow() {
-    guard windowCount() == 0 else { return }
+    guard !noLaunch, windowCount() == 0 else { return }
     // activate() rebuilds the window without taking keyboard focus.
     let deadline = Date().addingTimeInterval(6)
     while windowCount() == 0 && Date() < deadline {
         findMyApp()?.activate()
         Thread.sleep(forTimeInterval: 1.0)
     }
-    guard windowCount() == 0, allowRepair, !didRepair else { return }
-    // Last resort, opt-in: the app will not rebuild a window for `open`, so
-    // restart it. Find My is a stateless viewer, but the window visibly appears.
-    didRepair = true
-    restartFindMy()
 }
 
 func restartFindMy() {
@@ -587,13 +898,36 @@ func declineNotificationSheet() {
 func waitReady(timeout: TimeInterval) -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
+        if consoleBlocked() != nil { return false }
         refreshAX()
-        ensureWindow()
         declineNotificationSheet()
+        if !role("AXSheet").isEmpty { return false }
+        ensureWindow()
         if !tabButtons().isEmpty && rowStrings().count > TABS.count { return true }
         Thread.sleep(forTimeInterval: 0.5)
     }
     return false
+}
+
+func consoleBlocked() -> UICondition? {
+    var displays: UInt32 = 0
+    guard CGGetActiveDisplayList(0, nil, &displays) == .success else { return .unavailable }
+    // IOConsoleUsers exposes the lock flag used by the console, including for
+    // SSH-launched agents. A missing current-user session fails closed.
+    let root = IORegistryGetRootEntry(kIOMainPortDefault)
+    guard root != 0 else { return .unavailable }
+    defer { IOObjectRelease(root) }
+    let sessions = IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?
+        .takeRetainedValue() as? [[String: Any]]
+    let session = sessions?.first { $0["kCGSSessionUserIDKey"] as? UInt32 == getuid() }
+    return consoleCondition(session, displays: displays)
+}
+
+func currentUICondition() -> UICondition {
+    if let blocked = consoleBlocked() { return blocked }
+    if !role("AXSheet").isEmpty { return .blockedSheet }
+    if windowCount() == 0 { return .missingWindow }
+    return !tabButtons().isEmpty && rowStrings().count > TABS.count ? .ready : .unreadable
 }
 
 /// Select a tab and wait for *its own* rows. A press that silently no-ops would
@@ -631,13 +965,16 @@ func selectTab(_ want: String, previousRows: [String] = []) -> [SourceRow]? {
 /// code that says which one is missing.
 var promptedForTrust = false
 func prepare() throws {
+    if let blocked = consoleBlocked() {
+        throw Failure(message: "Find My console is \(blocked.rawValue); repair skipped.", code: 4, stage: blocked.rawValue)
+    }
     // The prompt only lists this binary in the Accessibility pane for a human
     // to switch on; it grants nothing. Once per process, not once per loop.
     let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: mode == "collect" && !promptedForTrust] as CFDictionary
     promptedForTrust = true
     guard AXIsProcessTrustedWithOptions(prompt) else {
         throw Failure(message: "no Accessibility permission. Grant it to this binary in "
-            + "System Settings > Privacy & Security > Accessibility.", code: 2)
+            + "System Settings > Privacy & Security > Accessibility.", code: 2, stage: "permission")
     }
     if findMyApp() == nil {
         if noLaunch { throw Failure(message: "Find My is not running (--launch=no)", code: 3) }
@@ -645,9 +982,28 @@ func prepare() throws {
     }
     guard findMyApp() != nil else { throw Failure(message: "could not launch Find My", code: 3) }
     refreshAX()
-    guard waitReady(timeout: 30) else {
-        throw Failure(message: "Find My UI never became readable. Is a display attached, the session "
-            + "unlocked and no sheet open over the window? Try --repair.", code: 4)
+    if !waitReady(timeout: 30) {
+        let condition = currentUICondition()
+        let result: UICondition
+        do {
+            result = try recoverUI(condition, enabled: allowRepair && !noLaunch,
+                                   now: Date().timeIntervalSince1970, health: &collectorHealth,
+                                   persist: { try $0.save(healthPath) }, restart: {
+                // Recheck immediately before a native effect; the console may
+                // have locked or a sheet appeared during the readiness wait.
+                let latest = currentUICondition()
+                guard [.missingWindow, .unreadable, .stale].contains(latest) else { return latest }
+                restartFindMy()
+                _ = waitReady(timeout: 30)
+                return currentUICondition()
+            })
+        } catch {
+            throw Failure(message: "Cannot persist repair budget; repair skipped.", code: 4, stage: "health_state")
+        }
+        guard result == .ready else {
+            throw Failure(message: "Find My UI unavailable (\(result.rawValue)); recovery: "
+                + (collectorHealth.repairDecision ?? "skipped") + ".", code: 4, stage: result.rawValue)
+        }
     }
 }
 
@@ -898,6 +1254,12 @@ func snapshot(_ wanted: [String]) -> [String: Any] {
     var bad: [String] = []
     var prev: [String] = []
     for tab in wanted {
+        if let blocked = consoleBlocked() ?? (!role("AXSheet").isEmpty ? .blockedSheet : nil) {
+            bad.append(tab)
+            result[tab.lowercased()] = []
+            result["failure_stage"] = blocked.rawValue
+            continue
+        }
         var got = selectTab(tab, previousRows: prev)
         if got == nil {
             // Back-to-back invocations can catch the UI mid-transition. Bounce
@@ -925,7 +1287,7 @@ func snapshot(_ wanted: [String]) -> [String: Any] {
     result["incomplete"] = bad
     // Never let an unread tab pass as "nothing to report".
     if !bad.isEmpty { warn("could not prove every row was read in tab(s): \(bad.joined(separator: ", "))") }
-    restoreTab(original)
+    if result["failure_stage"] == nil { restoreTab(original) }
     return result
 }
 
@@ -957,9 +1319,9 @@ func append(_ body: Data, to url: URL, token: String) -> String? {
     var failure: String?
     URLSession.shared.dataTask(with: request) { data, response, error in
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if let error { failure = error.localizedDescription }
+        if let error { failure = "network error \((error as NSError).code)" }
         else if !(200..<300).contains(status) {
-            failure = "HTTP \(status) \(String(decoding: (data ?? Data()).prefix(200), as: UTF8.self))"
+            failure = "HTTP \(status)"
         }
         done.signal()
     }.resume()
@@ -970,20 +1332,56 @@ func append(_ body: Data, to url: URL, token: String) -> String? {
 /// One collection: enumerate People, resolve rows through the handle map and
 /// append one record per resolved row. Prints one summary line (counts and the
 /// displayed-age histogram, never identities) and returns the exit code.
-var lastStaleRestart: Date?
 func collectOnce(_ url: URL, tokenCommand: String, handlesPath: String) -> Int32 {
+    do {
+        return try withHealthLock(healthPath) { collectLocked(url, tokenCommand: tokenCommand, handlesPath: handlesPath) }
+    } catch {
+        print(String(decoding: recordJSON(["at": iso.string(from: Date()), "stream": streamName,
+            "error": "health state lock unavailable; collection skipped", "health": ["status": "unknown"]]), as: UTF8.self))
+        fflush(stdout)
+        return 64
+    }
+}
+
+/// Lock order is health state, then UI. Hold health ownership through append
+/// and final save so another reader cannot erase a reserved restart budget.
+func collectLocked(_ url: URL, tokenCommand: String, handlesPath: String) -> Int32 {
     var summary: [String: Any] = ["at": iso.string(from: Date()), "stream": streamName]
-    defer { print(String(decoding: recordJSON(summary), as: UTF8.self)); fflush(stdout) }
+    collectorHealth = CollectorHealth.forCollection(healthPath)
+    if !collectorHealth.repairStateKnown { summary["health_state"] = "repair state unavailable; repair disabled" }
+    collectorHealth.interval = every > 0 ? every : 600
+    var recorded = false
+    var stage = "handles"
+    defer {
+        let now = Date().timeIntervalSince1970
+        if !recorded {
+            collectorHealth.record(now: now, stage: stage, complete: false, expected: 0,
+                                   appended: 0, fresh: 0, unresolved: 0)
+        }
+        do { try collectorHealth.save(healthPath) }
+        catch {
+            summary["health_state"] = "write failed"
+            collectorHealth.failureStage = "health_state"
+        }
+        summary["health"] = collectorHealth.json(now: now)
+        print(String(decoding: recordJSON(summary), as: UTF8.self)); fflush(stdout)
+    }
     guard let data = FileManager.default.contents(atPath: handlesPath),
           let handles = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] else {
-        summary["error"] = "handle map unreadable: \(handlesPath)"
+        summary["error"] = "handle map unreadable"
         return 64
     }
     let snap: [String: Any]
     do { snap = try withUILock { try prepare(); return snapshot(["People"]) } } catch {
         let failure = error as! Failure
+        stage = failure.stage
         summary["error"] = failure.message
         return failure.code
+    }
+    if let blocked = snap["failure_stage"] as? String {
+        stage = blocked
+        summary["error"] = "Find My source blocked (\(blocked)); collection skipped."
+        return 4
     }
     let complete = (snap["incomplete"] as? [String])?.isEmpty ?? false
     let rows = snap["people"] as? [[String: Any]] ?? []
@@ -995,26 +1393,35 @@ func collectOnce(_ url: URL, tokenCommand: String, handlesPath: String) -> Int32
         .mapValues(\.count)
     guard let token = shell(tokenCommand), !token.isEmpty else {
         summary["error"] = "token command failed"
+        stage = "token"
         return 65
     }
-    var appended = 0
-    for record in checks.records {
-        if let failure = append(recordJSON(record), to: url, token: token) {
-            summary["error"] = "append failed: \(failure)"
-            break
+    let upload = performAppend(checks.records, complete: complete, unresolved: checks.unresolved,
+                               now: { Date().timeIntervalSince1970 }, health: &collectorHealth,
+                               send: { append(recordJSON($0), to: url, token: token) })
+    recorded = true
+    summary["appended"] = upload.appended
+    if let error = upload.error { summary["error"] = "append failed: \(error)" }
+    // Stale-source recovery shares the same bounded budget as unreadable UI.
+    if staleView(checks.records, threshold: 1200) {
+        do {
+            _ = try withUILock {
+                try recoverUI(.stale, enabled: allowRepair && !noLaunch,
+                              now: Date().timeIntervalSince1970, health: &collectorHealth,
+                              persist: { try $0.save(healthPath) }, restart: {
+                    if let blocked = consoleBlocked() { return blocked }
+                    if !role("AXSheet").isEmpty { return .blockedSheet }
+                    restartFindMy()
+                    _ = waitReady(timeout: 30)
+                    return currentUICondition()
+                })
+            }
+        } catch {
+            collectorHealth.failureStage = "health_state"
+            summary["health_state"] = "cannot persist repair budget; repair skipped"
         }
-        appended += 1
     }
-    summary["appended"] = appended
-    // Opt-in self-heal: the next run reads a refreshed list. Hourly at most, so
-    // friends who genuinely stopped updating do not cause a restart loop.
-    if allowRepair && staleView(checks.records, threshold: 1200)
-        && lastStaleRestart.map({ Date().timeIntervalSince($0) >= 3600 }) ?? true {
-        lastStaleRestart = Date()
-        withUILock { restartFindMy() }
-        summary["restarted"] = "stale"
-    }
-    if appended < checks.records.count { return 6 }
+    if upload.error != nil { return 6 }
     return complete ? 0 : 5
 }
 
@@ -1034,13 +1441,19 @@ case "collect":
     }
 default:
     do {
-        result = try withUILock {
-            try prepare()
-            return mode == "detail"
-                ? ["fetched_at": iso.string(from: Date()), "detail": detail(detailName)]
-                : snapshot(mode == "all" ? TABS : TABS.filter { $0.lowercased() == mode })
+        result = try withHealthLock(healthPath) {
+            collectorHealth = CollectorHealth.forCollection(healthPath)
+            return try withUILock {
+                try prepare()
+                return mode == "detail"
+                    ? ["fetched_at": iso.string(from: Date()), "detail": detail(detailName)]
+                    : snapshot(mode == "all" ? TABS : TABS.filter { $0.lowercased() == mode })
+            }
         }
-    } catch { let f = error as! Failure; die(f.message, f.code) }
+    } catch {
+        if let f = error as? Failure { die(f.message, f.code) }
+        die("health state lock unavailable; read skipped", 64)
+    }
 }
 
 // MARK: - Output

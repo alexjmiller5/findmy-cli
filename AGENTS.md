@@ -65,6 +65,22 @@ Swift file, no dependencies. The installed package and app are named
   never written. No inferred country or email local-part case folding.
 - The app holds no knowledge of any credential store: the token arrives through
   `--token-cmd`, the person ids through `--handles`.
+- `health` exits before AX initialization and reads only private aggregate state.
+  The collector and readers acquire the health-file lock before the UI lock;
+  collectors retain it through uploads and final save. Never narrow that scope:
+  another writer could erase a reserved recovery budget.
+- Repair is opt-in and disabled by `--launch=no`. Unknown sheets, locked or
+  unavailable consoles block repair. Use the actual I/O registry root for
+  `IOConsoleUsers`; `IOService:/` does not expose this property.
+- Recovery permits two restarts per outage, 900 seconds apart, reserving the
+  budget and a pending result on disk before each effect. Missing initial state
+  may bootstrap; corrupt existing state disables repair until a healthy append.
+  A complete resolved upload with at least one fresh city check clears the
+  outage budget; individual stale/paused rows remain ineligible and unchanged.
+- Health state uses the standard XDG state directory (override `--health-file`),
+  atomic 0600 JSON and an adjacent lock. Three failed intervals are degraded;
+  stopped writers become stale. Health/logs contain counts and stages only,
+  never source labels, locations, credentials, sheet text or HTTP response bodies.
 - Run as a compiled binary; `swift findmy.swift` fails on the launch path.
 
 ## Packaging

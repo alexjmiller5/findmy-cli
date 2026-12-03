@@ -87,10 +87,12 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Pass `--repair`: restart Find My when its window is unreadable, or at
-        most hourly when every displayed age is over 20 minutes (a long-running
-        Find My can stop refreshing friends). The window visibly reappears, so
-        this suits an unattended Mac.
+        Pass `--repair`: bounded recovery for a missing window, unreadable
+        accessibility tree, or an entirely stale source view. At most two
+        restarts per outage, at least 15 minutes apart; locked/unavailable
+        consoles and unknown sheets block repair. The window visibly reappears,
+        so this suits an unattended Mac. Private aggregate health is available
+        through `findmy health`.
       '';
     };
   };

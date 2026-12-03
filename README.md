@@ -124,11 +124,13 @@ findmy detail <name>                full street address for one entry
 findmy collect --hub URL --token-cmd CMD --handles FILE [--stream NAME] [--every SECONDS]
                                     append coarse city checks to a soma stream
 findmy --selftest                   parser self-checks
+findmy health                       read collector health without UI or credentials
 
   --geocode      with `detail`, resolve lat/lon locally via MapKit
   --text         human-readable instead of JSON
   --repair       restart Find My if the UI is unreadable or (collect) has stopped refreshing
   --launch=no    never launch Find My; fail if it is not ready
+  --health-file FILE  override the private collector health state path
 ```
 
 `detail` prefers an exact label, then accepts a unique name prefix, case- and
@@ -255,6 +257,33 @@ Store the token where the command can read it from a launchd agent; for the
 login keychain, add it with `security add-generic-password -A` from a GUI
 session (`-A` lets the agent read it without a prompt).
 
+### Collector health
+
+`findmy health` reads aggregate state only, before initializing accessibility
+or looking up any application or credential. It exits 0 for `healthy`, 1 for
+`retrying`, `degraded`, `stale` or `unknown`. Three consecutive failed
+collections are degraded. If no summary has been written for 15 minutes
+(or the configured interval plus five minutes, if longer), status is stale,
+including when the process has stopped. Missing or unreadable state is unknown.
+
+The JSON includes the failure stage, consecutive failure count, last complete
+append and last fresh append times (Unix seconds), row/appended/fresh/unresolved
+counts, and recovery decisions, attempt count and last result. Healthy means a
+complete resolved batch was uploaded successfully and included at least one
+eligible fresh city check. It confirms that collection is working; individual
+friends can still be paused, unavailable or stale. Their original records and
+eligibility remain unchanged. Partial enumeration, unresolved rows, zero fresh
+city checks and partial/failed uploads cannot report healthy or replenish the
+recovery budget.
+
+State defaults to `$XDG_STATE_HOME/friend-location-collector/health.json`, or
+`~/.local/state/friend-location-collector/health.json`; `--health-file FILE`
+overrides it for both collection and health reads. The atomic JSON file is
+0600 in a newly created 0700 directory, with an adjacent private lock. Each
+collector log summary includes the same health fields. Logs and state contain
+aggregate counts and stages, never names, locations, sheet text, credentials
+or server response bodies. No external health notifications are sent.
+
 ## Other limits
 
 - **A logged-in GUI session with a real display.** A headless Mac with no
@@ -262,14 +291,21 @@ session (`-A` lets the agent read it without a prompt).
   for a framebuffer (`system_profiler SPDisplaysDataType`); an Apple-silicon
   Mac mini creates a virtual display with nothing attached, older machines may
   need a dummy HDMI plug or DeskPad. The session must also stay unlocked.
-- **`--repair` is opt-in.** Find My can end up running with zero windows, which
-  makes it unreadable. `activate()` usually rebuilds the window quietly; if that
-  fails, `--repair` kills and relaunches, which makes the window visibly pop up.
-  A long-running Find My can also stop refreshing friends while staying
-  readable (seen 2026-10-12 after three days up: every age grew by the
-  collection interval for an hour). With `--repair`, `collect` restarts it when
-  at least three friends show an exact age and even the freshest is over 20
-  minutes, at most once an hour, and logs `"restarted": "stale"`.
+- **`--repair` is opt-in.** Find My can have no window, an unreadable
+  accessibility tree despite an existing window, or a readable view that has
+  stopped updating. The collector can restart these views, with at most two
+  attempts per outage and at least 15 minutes between attempts. A stale-view
+  repair still requires at least three exact displayed ages and even the
+  freshest over 20 minutes. A complete fresh successful upload replenishes
+  the outage budget; restart cooldown remains in force after recovery.
+  Reservations and pending/results persist across process restarts. An exhausted
+  budget is explicit in health and requires operator attention to the underlying
+  condition; it does not cause unlimited restarts. A missing initial state file
+  permits bootstrap recovery; corrupt existing state disables repair until a
+  healthy collection replaces it. Locked/unavailable consoles, absent displays
+  and unknown sheets block repair. Only the exact notification pitch is
+  dismissed. `--launch=no` disables both launches and repair. A restart visibly
+  reopens the window, so repair suits an unattended Mac.
 - **Addresses, not GPS.** `detail` gives a street address and `--geocode` turns
   it into building-level coordinates. That is not a GPS fix.
 - **Some entries have no address.** Find My intermittently reports "Address

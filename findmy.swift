@@ -351,6 +351,7 @@ struct CollectorHealth: Codable {
             consecutiveFailures = 0
             recovery.attempts = 0 // retain cooldown across a recovery and immediate relapse
             repairStateKnown = true
+            repairDecision = nil; lastRepairResult = nil // a past repair outcome is not current once recovered
         } else { consecutiveFailures += 1 }
     }
 
@@ -653,6 +654,7 @@ if wantSelftest {
     health.record(now: 14800, stage: nil, complete: true, expected: 3, appended: 3, fresh: 2, unresolved: 0)
     assert(health.status(now: 14800) == "healthy" && health.consecutiveFailures == 0)
     assert(health.lastCompleteAppendAt == 14800 && health.lastFreshAppendAt == 14800)
+    assert(health.lastRepairResult == nil && health.repairDecision == nil)
     assert(health.status(now: 15701) == "stale" && health.recovery.attempts == 0)
     _ = try! recoverUI(.unreadable, enabled: true, now: 15701, health: &health,
                        persist: { _ in }, restart: restartReady)

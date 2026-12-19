@@ -31,6 +31,7 @@ let
   '';
 in
 {
+  imports = [ ./manual-steps.nix ];
   options.services.friend-location-collector = {
     enable = lib.mkEnableOption "the Find My collector appending coarse city checks to a soma stream";
 

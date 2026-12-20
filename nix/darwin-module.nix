@@ -142,6 +142,10 @@ in
         "--every"
         (toString cfg.interval)
       ] ++ lib.optional cfg.repair "--repair";
+      # Changes with the app, so the plist changes too and the switch reloads the
+      # agent; that makes macOS re-register the new signature before the next
+      # launch instead of killing it with a Launch Constraint Violation.
+      EnvironmentVariables.APP_BUNDLE_SOURCE = "${app}";
       KeepAlive = true;
       RunAtLoad = true;
       ThrottleInterval = 60;
